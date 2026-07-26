@@ -93,34 +93,47 @@ class FreenetWidget {
   }
 
   async getAccessToken() {
-    const sessionFilePath = this.fileManager.joinPath(this.documentsDirectory, 'session.json')
+    const sessionKey = `${appName}_session`
     let session
-    if (this.fileManager.fileExists(sessionFilePath)) {
-      if (!this.fileManager.isFileDownloaded(sessionFilePath)) {
-        this.log(`Downloading iCloud file: ${sessionFilePath}`)
-        await this.fileManager.downloadFileFromiCloud(sessionFilePath)
-      }
-      const content = await this.fileManager.readString(sessionFilePath)
+    if (Keychain.contains(sessionKey)) {
+      const content = Keychain.get(sessionKey)
       session = JSON.parse(content)
+      this.log('Loaded session from keychain')
     }
     else {
-      this.log(`File does not exist: ${sessionFilePath}`)
+      this.log('No session in keychain')
     }
 
     if (session) {
-      this.log('Using cached session')
       if (new Date() >= new Date(session.expires_at)) {
         this.log('Cached session has expired and is being refreshed')
-        session = await this.refreshSession(session)
-        this.storeSession(session, sessionFilePath)
+        try {
+          const oldRefreshToken = session.refresh_token
+          session = await this.refreshSession(session)
+          if (!session.refresh_token && oldRefreshToken) {
+            session.refresh_token = oldRefreshToken
+          }
+          this.storeSession(session)
+        } catch (error) {
+          this.log(`Refresh failed: ${error.message}`)
+          Keychain.remove(sessionKey)
+          if (config.runsInWidget) {
+            throw new Error('Session expired. Open Scriptable app to re-authenticate.')
+          }
+          session = await this.authenticate()
+          this.storeSession(session)
+        }
       }
       else {
         this.log('Cached session is still valid')
       }
     }
     else {
+      if (config.runsInWidget) {
+        throw new Error('No session found. Open Scriptable app to log in.')
+      }
       session = await this.authenticate()
-      this.storeSession(session, sessionFilePath)
+      this.storeSession(session)
     }
 
     const accessToken = session.access_token
@@ -161,7 +174,7 @@ class FreenetWidget {
     return newSession
   }
 
-  async storeSession(session, sessionFilePath) {
+  async storeSession(session) {
     if (session.jwt) {
       const expirationDate = new Date(0)
       expirationDate.setUTCSeconds(session.jwt.exp)
@@ -171,8 +184,8 @@ class FreenetWidget {
       session.expires_at = new Date(Date.now() + session.expires_in * 1000).toISOString()
     }
 
-    await this.replaceJsonFileContents(sessionFilePath, session)
-    this.log('Updated session cache')
+    Keychain.set(`${appName}_session`, JSON.stringify(session))
+    this.log('Updated session cache in keychain')
   }
 
   async promptForCredentials() {
@@ -480,14 +493,18 @@ class FreenetWidget {
       return
     }
     
-    const filePath = this.fileManager.joinPath(this.documentsDirectory, 'output.log')
-    let content
-    if (this.fileManager.fileExists(filePath)) {
-      content = this.fileManager.readString(filePath)
+    try {
+      const filePath = this.fileManager.joinPath(this.documentsDirectory, 'output.log')
+      let content
+      if (this.fileManager.fileExists(filePath)) {
+        content = this.fileManager.readString(filePath)
+      }
+      const line = `[${new Date().toISOString()}] ${message}`
+      content = content ? `${content}\n${line}` : line
+      this.fileManager.writeString(filePath, content)
+    } catch (error) {
+      console.log(`Failed to write log to file: ${error}`)
     }
-    const line = `[${new Date().toISOString()}] ${message}`
-    content = content ? `${content}\n${line}` : line
-    this.fileManager.writeString(filePath, content)
   }
 }
 
