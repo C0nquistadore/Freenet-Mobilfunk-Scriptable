@@ -116,6 +116,10 @@ class FreenetWidget {
           this.storeSession(session)
         } catch (error) {
           this.log(`Refresh failed: ${error.message}`)
+          if (!this.isAuthenticationFailure(error)) {
+            // Keep the session on transient errors like timeouts so the next refresh can retry
+            throw error
+          }
           Keychain.remove(sessionKey)
           if (config.runsInWidget) {
             throw new Error('Session expired. Open Scriptable app to re-authenticate.')
@@ -138,6 +142,17 @@ class FreenetWidget {
 
     const accessToken = session.access_token
     return accessToken
+  }
+
+  isAuthenticationFailure(error) {
+    if (!error) {
+      return false
+    }
+    const authErrorCodes = ['invalid_grant', 'invalid_token', 'access_denied', 'unauthorized_client']
+    if (authErrorCodes.includes(error.errorCode)) {
+      return true
+    }
+    return error.statusCode === 400 || error.statusCode === 401
   }
 
   async authenticate() {
@@ -401,21 +416,39 @@ class FreenetWidget {
   }
 
   async handleHttpResponse(kind, debugOutputPath, request, responseBody, error) {
-    this.log(`${request.method} ${request.url} -> ${request.response.statusCode}`)
+    const statusCode = request.response ? request.response.statusCode : 'no response'
+    this.log(`${request.method} ${request.url} -> ${statusCode}`)
     await this.writeHttpDebugOutput(debugOutputPath, request, responseBody, error)
     if (responseBody?.error_description) {
-      throw Error(`${kind} failed: ${responseBody.error_description}`)
+      const authError = new Error(`${kind} failed: ${responseBody.error_description}`)
+      authError.errorCode = responseBody.error
+      authError.statusCode = statusCode
+      throw authError
     }
     if (error) {
+      if (error.statusCode === undefined && typeof statusCode === 'number') {
+        error.statusCode = statusCode
+      }
       if (debug) {
         throw error
       }
-      throw Error(`${kind} failed for unknown reasons.`)
+      const requestError = new Error(`${kind} failed for unknown reasons.`)
+      requestError.errorCode = error.errorCode
+      requestError.statusCode = statusCode
+      throw requestError
     }
   }
 
   async writeHttpDebugOutput(outputPath, request, responseBody, error) {
-    const debugInfo = { error: error, request: request, responseBody: responseBody ?? await request.loadString() }
+    let body = responseBody
+    if (body === undefined && request.response) {
+      try {
+        body = await request.loadString()
+      } catch (readError) {
+        this.log(`Failed to read response body: ${readError.message}`)
+      }
+    }
+    const debugInfo = { error: error, request: request, responseBody: body }
     await this.replaceJsonFileContents(outputPath, debugInfo)
   }
 
@@ -512,6 +545,7 @@ const freenetWidget = new FreenetWidget()
 
 const widget = await freenetWidget.createSmallWidget()
 widget.backgroundColor = new Color('#00777777')
+widget.url = URLScheme.forRunningScript()
 
 if (!config.runsInWidget) {
   await widget.presentSmall()
